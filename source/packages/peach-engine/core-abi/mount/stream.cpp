@@ -2,6 +2,12 @@
 #include "../../native/core/style/border_style.h"
 #include "../../native/core/style/visual_style.h"
 #include "stream.h"
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include "../../native/layout/block_layout.h"
+#endif
+#endif
 #include "../style/transform_style.h"
 #include "../core/css.h"
 #include "../peach_core_layers.h"
@@ -1309,7 +1315,8 @@ struct peach_core_impl::LayerStream {
     fields[peach_composite::kWidth] = d[peach_scene::kWidth] * scale;
     fields[peach_composite::kHeight] = d[peach_scene::kHeight] * scale;
     fields[kScale] = 1;
-    if (!presented && rowPresentation.offset == 0) {
+    const bool staticBox = !presented && rowPresentation.offset == 0;
+    if (staticBox) {
       // css layout keeps 1/64 point edges, and a layer between device pixels clips
       // hairline borders or resamples soft; snap static box edges once in the core
       peach_layout::snapMountedAxis(fields[peach_composite::kTranslateX], fields[peach_composite::kWidth], 1);
@@ -1448,11 +1455,52 @@ struct peach_core_impl::LayerStream {
     bool paintReadsStamp = false;
     constexpr bool blendedBackground = false;
 #endif
+#if defined(__APPLE__)
+    bool fragmentBoxes = false;
+#if TARGET_OS_OSX
+    constexpr int decoration = kPaintFill | kPaintBorder;
+    if ((paintBits & decoration) && !(paintBits & kPaintGradient) &&
+        core->active->device.personality == PEACH_PERSONALITY_NONE && core->table->slot(slot).kind == PEACH_NODE_BOX) {
+      const auto* pieces = peach_layout::inlineFragments(slot);
+      const bool chip = (paintBits & decoration) == decoration;
+      if (pieces && !pieces->empty() && (pieces->size() > 1 || chip)) {
+        const bool clone = peach_style_store::clonesDecoration(slot);
+        const bool complexBorder = (paintBits & kPaintBorder) && (!(paintBits & kPaintBorderUniform) ||
+            (paintBits & (kPaintBorderStyleMask << kPaintBorderStyleShift)));
+        // Keep One's clip path for ordinary slices. Chips, cloned edges and
+        // nonuniform borders need a separate box per line on the Mac.
+        fragmentBoxes = clone || pieces->size() == 1 || complexBorder || cssRadii.has_value();
+        const size_t begin = paint.size();
+        paint.insert(paint.end(), {kPaintInlineFragmentsItem, double(2 + 4 * pieces->size()),
+            double(clone), double(peach_layout::rightToLeft(slot))});
+        for (const auto& piece : *pieces) {
+          double x = piece.x * scale, y = piece.y * scale;
+          double width = piece.width, height = piece.height;
+          if (staticBox) {
+            // Snap the inline edges in CSS pixels, but keep the text layer on the device grid.
+            x = d[kX] + placement.x + piece.x;
+            y = d[kY] + placement.y + piece.y;
+            peach_layout::snapMountedAxis(x, width, 1);
+            peach_layout::snapMountedAxis(y, height, 1);
+            x = x * scale - fields[peach_composite::kTranslateX];
+            y = y * scale - fields[peach_composite::kTranslateY];
+            fragmentBoxes |= x != std::round(piece.x * scale) || y != std::round(piece.y * scale) ||
+                x + width * scale != std::round((piece.x + piece.width) * scale) ||
+                y + height * scale != std::round((piece.y + piece.height) * scale);
+          }
+          paint.insert(paint.end(), {x, y, x + width * scale, y + height * scale});
+        }
+        if (!fragmentBoxes) paint.resize(begin);
+      }
+    }
+#endif
+#endif
     if (!blendedBackground && (paintBits & kPaintFill)) {
       const auto insets = (paintBits & kPaintGradient) ? layersFillInsets(core, slot) : std::nullopt;
       const auto clip = peach_style_store::backgroundClip(slot);
 #if defined(__APPLE__)
-      const bool lines = !peach_style_store::backgroundClipsText(clip) && painterInlineFillClip(core, slot, paint);
+      const bool lines = !fragmentBoxes && !peach_style_store::backgroundClipsText(clip) &&
+          painterInlineFillClip(core, slot, paint);
 #else
       constexpr bool lines = false;
 #endif
@@ -1466,7 +1514,7 @@ struct peach_core_impl::LayerStream {
     boxShadows(true);
     if ((paintBits & kPaintBorder) && !painterBorderImagePaint(core, slot, paint)
 #if defined(__APPLE__)
-        && !painterInlineBorder(core, slot, paint)
+        && (fragmentBoxes || !painterInlineBorder(core, slot, paint))
 #endif
     ) {
       paint.insert(paint.end(), {kPaintBorderItem, 21});

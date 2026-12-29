@@ -8,3 +8,7 @@
     outline: 3px solid CanvasText;
   }
 }
+
+.one-markdown :not(pre) > code {
+  box-decoration-break: clone;
+}

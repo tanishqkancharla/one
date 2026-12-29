@@ -640,6 +640,16 @@ const peach_inline::FontFamilies& InlineSource::inlineFamilies(uint32_t atom) {
 }
 
 void InlineSource::resolveInlineSystemFont(peach_inline::Face& face) const {
+#if defined(SK_BUILD_FOR_MAC)
+  const auto& names = *face.families;
+  using Axis = SkFontArguments::VariationPosition::Coordinate;
+  // SF's named weights differ from CSS (e.g. Semibold is 590, not 600).
+  if (core->active->device.personality == PEACH_PERSONALITY_NONE && core->painter->platformFonts &&
+      face.weight != 400 && !names.empty() &&
+      std::string_view(names.front().c_str()) == peach::desktop::macFonts.system &&
+      std::ranges::none_of(face.variations, [](const auto& axis) { return axis.axis == Axis::wght; }))
+    face.variations.push_back({Axis::wght, static_cast<float>(face.weight)});
+#endif
   if (core->active->device.personality != PEACH_PERSONALITY_IOS) return;
   const auto& painter = *core->painter;
 #if defined(SK_BUILD_FOR_IOS)

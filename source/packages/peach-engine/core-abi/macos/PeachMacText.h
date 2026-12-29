@@ -18,6 +18,7 @@ NSAttributedString* PeachMacAttributedText(peach_core* core, const peach_text_re
 - (void)showSelection:(peach_node)node core:(peach_core*)core inView:(NSView*)view;
 @property(nonatomic) peach_node peachNode;
 @property(nonatomic) BOOL tableRowEmphasized;
+@property(nonatomic, strong) NSColor* inlineBackdrop;
 - (void)update:(PeachMacText*)text record:(const peach_text_record*)record scale:(CGFloat)scale;
 // text in an inline formatting context, which the core laid out and shaped
 - (void)showInline:(const peach_mount_node&)node core:(peach_core*)core scale:(CGFloat)scale inView:(NSView*)view;

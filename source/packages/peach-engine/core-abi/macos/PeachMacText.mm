@@ -683,14 +683,16 @@ static void alignInlineGlyphs(std::vector<peach_inline::Glyphs>& runs, CGFloat s
 }
 
 static bool drawRetinaGlyphs(CGContextRef context, CGSize size, CGFloat scale, NSColor* color,
-                             const std::vector<peach_inline::Glyphs>& runs) {
+                             NSColor* backdrop, const std::vector<peach_inline::Glyphs>& runs) {
+  const double w = std::ceil(size.width * scale), h = std::ceil(size.height * scale);
+  if (!(w > 0 && h > 0 && w * h <= 4 * 1024 * 1024)) return false;
   NSColor* rgb = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
   SkBitmap bitmap;
-  if (!rgb || !bitmap.tryAllocN32Pixels(SkScalarCeilToInt(size.width * scale),
-                                         SkScalarCeilToInt(size.height * scale))) return false;
-  // Keep linear A8 coverage. Skia premultiplies the ink, Core Animation supplies the background.
+  if (!rgb || !bitmap.tryAllocN32Pixels(w, h)) return false;
   SkCanvas canvas(bitmap, SkSurfaceProps(0, kUnknown_SkPixelGeometry, 0, 1));
-  canvas.clear(SK_ColorTRANSPARENT);
+  const SkColor fill = backdrop ? SkColor4f{float(backdrop.redComponent), float(backdrop.greenComponent),
+                                          float(backdrop.blueComponent), 1}.toSkColor() : SK_ColorTRANSPARENT;
+  canvas.clear(fill);
   canvas.scale(scale, scale);
   SkPaint paint(SkColor4f{float(rgb.redComponent), float(rgb.greenComponent),
                           float(rgb.blueComponent), float(rgb.alphaComponent)});
@@ -701,6 +703,14 @@ static bool drawRetinaGlyphs(CGContextRef context, CGSize size, CGFloat scale, N
     font.setEdging(SkFont::Edging::kAntiAlias);
     canvas.drawGlyphs(run.ids, run.positions, {0, 0}, font, paint);
   }
+  // Skia rounds opaque source-over differently than Core Animation. Leave unused pixels clear.
+  if (backdrop) {
+    const SkPMColor flat = SkPreMultiplyColor(fill);
+    for (int y = 0; y < bitmap.height(); ++y) {
+      auto* row = bitmap.getAddr32(0, y);
+      for (int x = 0; x < bitmap.width(); ++x) if (row[x] == flat) row[x] = 0;
+    }
+  }
   CGImageRef image = SkCreateCGImageRef(bitmap);
   if (!image) return false;
   const CGFloat height = bitmap.height() / scale;
@@ -710,7 +720,7 @@ static bool drawRetinaGlyphs(CGContextRef context, CGSize size, CGFloat scale, N
 }
 
 @implementation PeachMacParagraphLayer {
-  CGFloat _inlinePhaseX;
+  CGFloat _inlinePhaseX, _inlineInkBottom;
   std::vector<peach_inline::Glyphs> _inlineGlyphs;
   std::vector<peach_core_impl::InlineDecorationStroke> _decorations;
   std::vector<SkRect> _selectionRects;
@@ -753,6 +763,11 @@ static bool drawRetinaGlyphs(CGContextRef context, CGSize size, CGFloat scale, N
 - (void)setBounds:(CGRect)bounds {
   // preserve previous _layout until update: replaces it so live window resize never flashes blank
   [super setBounds:bounds];
+}
+- (void)setInlineBackdrop:(NSColor*)color {
+  if (_inlineBackdrop == color || [_inlineBackdrop isEqual:color]) return;
+  _inlineBackdrop = color;
+  [self setNeedsDisplay];
 }
 - (BOOL)tableRowEmphasized { return _tableRowEmphasized; }
 - (void)setTableRowEmphasized:(BOOL)emphasized {
@@ -848,6 +863,22 @@ static bool drawRetinaGlyphs(CGContextRef context, CGSize size, CGFloat scale, N
       self.contentsScale == scale && _inlinePhaseX == phaseX &&
       ink.revision != 0 && ink.revision == _inlineRevision &&
       glyphs->size() == _inlineGlyphs.size();
+  // A rounded CSS descent can be smaller than the glyphs' actual ink bounds.
+  if (hasGlyphs && !sameGlyphs) {
+    _inlineInkBottom = 0;
+    std::vector<SkRect> boxes;
+    for (const auto& run : *glyphs) {
+      boxes.resize(run.ids.size());
+      run.font.getBounds(run.ids, boxes, nullptr);
+      for (size_t i = 0; i < boxes.size(); ++i)
+        _inlineInkBottom = std::max<CGFloat>(_inlineInkBottom, run.positions[i].y() + boxes[i].bottom());
+    }
+  }
+  if (hasGlyphs && !self.delegate && !self.masksToBounds && _inlineInkBottom > self.bounds.size.height) {
+    CGRect bounds = self.bounds;
+    bounds.size.height = std::ceil(_inlineInkBottom * scale) / scale;
+    self.bounds = bounds;
+  }
   const bool unchanged = _hasInline && !_layout && _node == node.node &&
       _paragraphSelection.empty() && self.contentsScale == scale &&
       CGSizeEqualToSize(_layoutBounds, self.bounds.size) &&
@@ -921,7 +952,10 @@ static bool drawRetinaGlyphs(CGContextRef context, CGSize size, CGFloat scale, N
     const auto draw = [&](NSColor* color) {
       CGContextSaveGState(context);
       CGContextScaleCTM(context, 1, -1);
-      if (self.contentsScale >= 2 && drawRetinaGlyphs(context, self.bounds.size, self.contentsScale, color, _inlineGlyphs)) {
+      NSColor* backdrop = _selectionRects.empty() && _decorations.empty() && _fadeSpans.empty() &&
+          !_tableRowEmphasized && color.alphaComponent == 1 ? _inlineBackdrop : nil;
+      if (self.contentsScale >= 2 && drawRetinaGlyphs(context, self.bounds.size, self.contentsScale,
+                                                     color, backdrop, _inlineGlyphs)) {
         CGContextRestoreGState(context);
         return;
       }

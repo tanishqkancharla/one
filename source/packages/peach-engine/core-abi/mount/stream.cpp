@@ -1293,7 +1293,8 @@ struct peach_core_impl::LayerStream {
     fields[peach_composite::kWidth] = d[peach_scene::kWidth] * scale;
     fields[peach_composite::kHeight] = d[peach_scene::kHeight] * scale;
     fields[kScale] = 1;
-    if (!presented && rowPresentation.offset == 0) {
+    const bool staticBox = !presented && rowPresentation.offset == 0;
+    if (staticBox) {
       // css layout keeps 1/64 point edges, and a layer between device pixels clips
       // hairline borders or resamples soft; snap static box edges once in the core
       peach_layout::snapMountedAxis(fields[peach_composite::kTranslateX], fields[peach_composite::kWidth], 1);
@@ -1435,12 +1436,24 @@ struct peach_core_impl::LayerStream {
 #if defined(__APPLE__) && TARGET_OS_OSX
     if (!ios && (paintBits & (kPaintFill | kPaintBorder))) {
       const auto* pieces = peach_layout::inlineFragments(slot);
-      if (pieces && pieces->size() > 1) {
+      const bool plainBox = (paintBits & (kPaintFill | kPaintBorder | kPaintGradient)) == (kPaintFill | kPaintBorder);
+      if (pieces && !pieces->empty() && (pieces->size() > 1 || plainBox)) {
         paint.insert(paint.end(), {kPaintInlineFragmentsItem, double(2 + 4 * pieces->size()),
             double(peach_style_store::clonesDecoration(slot)), double(peach_layout::rightToLeft(slot))});
-        for (const auto& piece : *pieces)
-          paint.insert(paint.end(), {piece.x * scale, piece.y * scale,
-              (piece.x + piece.width) * scale, (piece.y + piece.height) * scale});
+        for (const auto& piece : *pieces) {
+          double x = piece.x * scale, y = piece.y * scale;
+          double width = piece.width, height = piece.height;
+          if (staticBox) {
+            // Snap the inline edges in CSS pixels, but keep the text layer on the device grid.
+            x = d[kX] + placement.x + piece.x;
+            y = d[kY] + placement.y + piece.y;
+            peach_layout::snapMountedAxis(x, width, 1);
+            peach_layout::snapMountedAxis(y, height, 1);
+            x = x * scale - fields[peach_composite::kTranslateX];
+            y = y * scale - fields[peach_composite::kTranslateY];
+          }
+          paint.insert(paint.end(), {x, y, x + width * scale, y + height * scale});
+        }
       }
     }
 #endif

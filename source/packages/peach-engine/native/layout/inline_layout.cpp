@@ -1876,6 +1876,24 @@ class Paragraphs final : public Engine {
       built.layout(1e9);
       max = indent == 0 && !negativeAdvances ? paragraph.getMaxIntrinsicWidth()
           : indented(built, 1e9);
+#if defined(SK_BUILD_FOR_MAC)
+      // Include the design-unit rounding used by alignInlineGlyphs in a label's
+      // intrinsic width, but never give Core Text less room than it needs to fit.
+      if (factory_ == makeCoreTextParagraph && !face.variations.empty() && items.size() == 1 &&
+          items.front().kind == InlineItem::kRun && paragraph.lineNumber() == 1) {
+        double ink = max;
+        paragraph.visit([&](int, const Paragraph::VisitorInfo* run) {
+          if (!run || run->count == 0 || run->font.getSize() <= 0 || !run->font.getTypeface()) return;
+          const double units = run->font.getTypeface()->getUnitsPerEm() / double(run->font.getSize());
+          if (units <= 0) return;
+          STArray<32, SkScalar> widths;
+          widths.resize(run->count);
+          run->font.getWidths({run->glyphs, run->count}, widths);
+          for (double width : widths) ink += std::round(width * units) / units - width;
+        });
+        max = std::max(max, ink);
+      }
+#endif
       if (mixed && !negativeAdvances) {
         std::vector<LineMetrics> lines;
         paragraph.getLineMetrics(lines);

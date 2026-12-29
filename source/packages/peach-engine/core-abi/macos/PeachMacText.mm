@@ -9,7 +9,10 @@
 #include "../peach_core_dom_text.h"
 #include "../../native/scene_table.h"
 #include "../../native/paint/walk_order.h"
+#include "include/core/SkBitmap.h"
+#include "include/core/SkCanvas.h"
 #include "include/ports/SkTypeface_mac.h"
+#include "include/utils/mac/SkCGUtils.h"
 #include "peach_core_closure_fields.h"
 #include <algorithm>
 #include <array>
@@ -679,6 +682,33 @@ static void alignInlineGlyphs(std::vector<peach_inline::Glyphs>& runs, CGFloat s
   }
 }
 
+static bool drawRetinaGlyphs(CGContextRef context, CGSize size, CGFloat scale, NSColor* color,
+                             const std::vector<peach_inline::Glyphs>& runs) {
+  NSColor* rgb = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+  SkBitmap bitmap;
+  if (!rgb || !bitmap.tryAllocN32Pixels(SkScalarCeilToInt(size.width * scale),
+                                         SkScalarCeilToInt(size.height * scale))) return false;
+  // Keep linear A8 coverage. Skia premultiplies the ink, Core Animation supplies the background.
+  SkCanvas canvas(bitmap, SkSurfaceProps(0, kUnknown_SkPixelGeometry, 0, 1));
+  canvas.clear(SK_ColorTRANSPARENT);
+  canvas.scale(scale, scale);
+  SkPaint paint(SkColor4f{float(rgb.redComponent), float(rgb.greenComponent),
+                          float(rgb.blueComponent), float(rgb.alphaComponent)});
+  for (const auto& run : runs) {
+    SkFont font = run.font;
+    font.setSubpixel(true);
+    font.setHinting(SkFontHinting::kNone);
+    font.setEdging(SkFont::Edging::kAntiAlias);
+    canvas.drawGlyphs(run.ids, run.positions, {0, 0}, font, paint);
+  }
+  CGImageRef image = SkCreateCGImageRef(bitmap);
+  if (!image) return false;
+  const CGFloat height = bitmap.height() / scale;
+  CGContextDrawImage(context, CGRectMake(0, -height, bitmap.width() / scale, height), image);
+  CGImageRelease(image);
+  return true;
+}
+
 @implementation PeachMacParagraphLayer {
   CGFloat _inlinePhaseX;
   std::vector<peach_inline::Glyphs> _inlineGlyphs;
@@ -891,6 +921,10 @@ static void alignInlineGlyphs(std::vector<peach_inline::Glyphs>& runs, CGFloat s
     const auto draw = [&](NSColor* color) {
       CGContextSaveGState(context);
       CGContextScaleCTM(context, 1, -1);
+      if (self.contentsScale >= 2 && drawRetinaGlyphs(context, self.bounds.size, self.contentsScale, color, _inlineGlyphs)) {
+        CGContextRestoreGState(context);
+        return;
+      }
       CGContextSetFillColorWithColor(context, color.CGColor);
       CGPoint stackPositions[128];
       std::vector<CGPoint> heapPositions;

@@ -43,6 +43,11 @@
 #include "../../native/paint/paint_facts.h"
 #include "../../native/core/value/values.h"
 #include "../style/transform_style.h"
+#include "include/core/SkBitmap.h"
+#include "include/core/SkCanvas.h"
+#include "include/core/SkRRect.h"
+#include "include/core/SkSurface.h"
+#include "include/utils/mac/SkCGUtils.h"
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
@@ -84,15 +89,87 @@ static NSDictionary<NSString*, id<CAAction>>* peachNoLayerActions() {
 
 @interface PeachMacLayer : CALayer
 @property(nonatomic) peach_node peachNode;
+@property(nonatomic, strong, readonly) NSColor* roundedFill;
 @end
 
-@implementation PeachMacLayer
+static NSColor* inlineBackdrop(PeachMacLayer* box, PeachMacParagraphLayer* text) {
+  const CGColorRef fill = box.contents ? box.roundedFill.CGColor : box.backgroundColor;
+  if (!fill || CGColorGetAlpha(fill) != 1 ||
+      !CATransform3DIsIdentity(box.sublayerTransform) || text.delegate || text.backgroundColor ||
+      text.sublayers.count || text.contentsScale < 2) return nil;
+  for (CALayer* layer : std::array<CALayer*, 2>{box, text}) {
+    if (layer.opacity != 1 || layer.mask || layer.borderWidth || layer.shadowOpacity ||
+        layer.masksToBounds || !CATransform3DIsIdentity(layer.transform) || layer.compositingFilter ||
+        layer.filters.count || layer.backgroundFilters.count || layer.animationKeys.count) return nil;
+  }
+  // Keep the entire raster, including descenders, inside the solid part of the rounded box.
+  const CGFloat inset = std::max<CGFloat>(1, box.cornerRadius / 2);
+  const CGRect frame = text.frame;
+  const CGFloat scale = text.contentsScale;
+  if (CGRectIsEmpty(frame)) return nil;
+  const auto aligned = [scale](CGFloat v) { return std::round(v * scale) == v * scale; };
+  if (!aligned(frame.origin.x) || !aligned(frame.origin.y) || !aligned(frame.size.width) ||
+      !aligned(frame.size.height) || !CGRectContainsRect(CGRectInset(box.bounds, inset, inset), frame)) return nil;
+  return [[NSColor colorWithCGColor:fill] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+}
+
+@implementation PeachMacLayer {
+  CGSize _fillPixels;
+  CGFloat _fillRadius;
+}
 - (instancetype)init {
   if ((self = [super init])) {
     self.anchorPoint = CGPointZero;
     self.actions = peachNoLayerActions();
   }
   return self;
+}
+// Keep one solid pixel beside the stretchable center for linear filtering. Bound
+// the raster to 256 KiB even when the layer spans an entire scroll document.
+- (BOOL)paintRoundedFill:(NSColor*)color scale:(CGFloat)scale {
+  const CGFloat radius = self.cornerRadius * scale;
+  const CGSize size = self.bounds.size;
+  const CGFloat w = size.width * scale, h = size.height * scale;
+  const CGFloat cap = std::ceil(radius) + 1, side = 2 * cap + 1;
+  if (!(radius > 0 && side <= 256 && std::isfinite(w) && std::isfinite(h) &&
+        w > 0 && h > 0 && w == std::floor(w) && h == std::floor(h))) return NO;
+  const CGSize pixels = {std::min(w, side), std::min(h, side)};
+  if (_fillRadius == radius && CGSizeEqualToSize(_fillPixels, pixels) && self.contentsScale == scale &&
+      [_roundedFill isEqual:color] && self.contents) return YES;
+
+  const auto info = SkImageInfo::Make(pixels.width, pixels.height, kRGBA_8888_SkColorType,
+                                      kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  auto surface = SkSurfaces::Raster(info);
+  if (!surface) return NO;
+  SkCanvas* canvas = surface->getCanvas();
+  canvas->clipRRect(SkRRect::MakeRectXY(SkRect::MakeWH(pixels.width, pixels.height), radius, radius), true);
+  canvas->drawColor(SkColor4f{float(color.redComponent), float(color.greenComponent), float(color.blueComponent), 1});
+  CGImageRef image = PeachRasterCGImage(surface->makeImageSnapshot());
+  if (!image) return NO;
+  self.contents = (__bridge id)image;
+  CGImageRelease(image);
+  self.contentsScale = scale;
+  self.contentsCenter = CGRectMake(w >= side ? cap / side : 0, h >= side ? cap / side : 0,
+                                   w >= side ? 1 / side : 1, h >= side ? 1 / side : 1);
+  _fillPixels = pixels;
+  _fillRadius = radius;
+  _roundedFill = color;
+  return YES;
+}
+- (void)clearRoundedFill {
+  self.contents = nil;
+  self.contentsCenter = CGRectMake(0, 0, 1, 1);
+  self.contentsScale = 1;
+  _roundedFill = nil;
+}
+- (void)layoutSublayers {
+  [super layoutSublayers];
+  NSArray<CALayer*>* children = self.sublayers;
+  for (CALayer* child in children) {
+    if (![child isKindOfClass:PeachMacParagraphLayer.class]) continue;
+    PeachMacParagraphLayer* text = (PeachMacParagraphLayer*)child;
+    text.inlineBackdrop = children.count == 1 ? inlineBackdrop(self, text) : nil;
+  }
 }
 @end
 
@@ -151,13 +228,39 @@ static void clearBorders(CALayer* layer) {
     state->valid = NO;
   }
 }
+static bool uniformBorder(const double* values) {
+  return std::equal(values + 1, values + 4, values) && std::equal(values + 8, values + 20, values + 4);
+}
+
+// Rasterize the fill and solid inset together. Clipping the ring at the outer
+// radius keeps the same antialias coverage as a CSS inset shadow.
+static CGImageRef inlineBoxImage(CGSize size, double scale, double radius,
+                                 const double* fill, const double* border) {
+  const double w = std::round(size.width * scale), h = std::round(size.height * scale);
+  if (!(w > 0 && h > 0 && w * h <= 4 * 1024 * 1024)) return nullptr;
+  SkBitmap bitmap;
+  if (!bitmap.tryAllocN32Pixels(w, h)) return nullptr;
+  SkCanvas canvas(bitmap);
+  canvas.clear(SK_ColorTRANSPARENT);
+  const auto rect = SkRect::MakeWH(bitmap.width(), bitmap.height());
+  const auto outer = SkRRect::MakeRectXY(rect, radius * scale, radius * scale);
+  SkPaint paint;
+  paint.setAntiAlias(true);
+  paint.setColor4f({float(fill[0]), float(fill[1]), float(fill[2]), float(fill[3])});
+  canvas.drawRRect(outer, paint);
+  canvas.clipRRect(outer, true);
+  paint.setColor4f({float(border[4]), float(border[5]), float(border[6]), float(border[7])});
+  auto inner = outer;
+  inner.inset(border[0], border[0]);
+  canvas.drawDRRect(SkRRect::MakeRect(rect), inner, paint);
+  return SkCreateCGImageRef(bitmap);
+}
+
 // the sides go above the backgrounds, which are the layer's first sublayers
 static void applyBorders(CALayer* layer, NSUInteger backgrounds, const double* values, double scale,
                          const std::optional<std::array<double, 8>>& cssRadii,
                          const std::optional<peach_paint::css_corner::Curvatures>& curves) {
-  const BOOL equalWidths = std::equal(values + 1, values + 4, values);
-  const BOOL equalColors = std::equal(values + 4, values + 8, values + 8) && std::equal(values + 4, values + 8, values + 12) && std::equal(values + 4, values + 8, values + 16);
-  if (!cssRadii && equalWidths && equalColors) {
+  if (!cssRadii && uniformBorder(values)) {
     clearBorders(layer);
     if (layer.borderWidth != values[0] / scale) layer.borderWidth = values[0] / scale;
     NSColor* color = [NSColor colorWithSRGBRed:values[4] green:values[5] blue:values[6] alpha:values[7]];
@@ -2673,6 +2776,8 @@ static CALayer* lastDecorationLayer(CALayer* layer) {
   int borderAreaSlot = -1;
   const double* glyphClip = nullptr;
   int glyphClipCount = 0;
+  std::span<const double> fragments;
+  bool clone = false, rtl = false;
   std::array<sk_sp<SkImage>, 2> borderAreaRasters;
   for (size_t at = 0; at < model.paint->size();) {
     const int raw = int((*model.paint)[at]), count = int((*model.paint)[at + 1]);
@@ -2680,7 +2785,60 @@ static CALayer* lastDecorationLayer(CALayer* layer) {
     const bool text = (raw & kPaintGlyphClipped) != 0;
     const int kind = area || text ? raw & kPaintKindMask : raw & ~kPaintNearest;
     const double* v = model.paint->data() + at + 2;
-    if (kind == kPaintBackgroundTextClipItem) {
+    if (kind == kPaintInlineFragmentsItem && count >= 6 && (count - 2) % 4 == 0) {
+      clone = v[0];
+      rtl = v[1];
+      fragments = {v + 2, size_t(count - 2)};
+    } else if (!fragments.empty() && !area && !text &&
+               ((kind == kPaintFillItem && count == 4) || (kind == kPaintBorderItem && count == 21))) {
+      const double* inset = nullptr;
+      const auto next = std::span(*model.paint).subspan(at + 2 + count);
+      if (kind == kPaintFillItem && uniform && (clone || fragments.size() == 4) &&
+          next.size() >= 23 && next[0] == kPaintBorderItem && next[1] == 21) {
+        const auto border = next.subspan(2, 21);
+        if (border.back() == 0 && uniformBorder(border.data())) {
+          inset = border.data();
+          at += 2 + border.size();
+        }
+      }
+      for (size_t i = 0; i < fragments.size(); i += 4) {
+        const bool first = i == 0, last = i + 4 == fragments.size();
+        const bool left = clone || (rtl ? last : first);
+        const bool right = clone || (rtl ? first : last);
+        auto radii = corners;
+        if (!left) radii[0] = radii[3] = CGSizeZero;
+        if (!right) radii[1] = radii[2] = CGSizeZero;
+        CAShapeLayer* line = [CAShapeLayer layer];
+        const double x = std::round(fragments[i]), y = std::round(fragments[i + 1]);
+        line.frame = CGRectMake(x / scale, y / scale,
+            (std::round(fragments[i + 2]) - x) / scale, (std::round(fragments[i + 3]) - y) / scale);
+        CGImageRef image = inset ? inlineBoxImage(line.bounds.size, scale, radii[0].width, v, inset) : nullptr;
+        if (image) {
+          line.contentsScale = scale;
+          line.contents = (__bridge id)image;
+          CGImageRelease(image);
+        } else if (kind == kPaintFillItem) {
+          CGPathRef path = contour(line.bounds, radii);
+          line.path = path;
+          CGPathRelease(path);
+          line.fillColor = [NSColor colorWithSRGBRed:v[0] green:v[1] blue:v[2] alpha:v[3]].CGColor;
+        }
+        if (kind == kPaintBorderItem || (inset && !line.contents)) {
+          std::array<double, 21> border;
+          std::copy_n(inset ? inset : v, border.size(), border.begin());
+          if (!left) border[3] = 0;
+          if (!right) border[1] = 0;
+          std::array<double, 8> sizes;
+          for (size_t i = 0; i < radii.size(); ++i) {
+            sizes[2 * i] = radii[i].width;
+            sizes[2 * i + 1] = radii[i].height;
+          }
+          applyBorders(line, 0, border.data(), scale, sizes, curves);
+        }
+        [backing insertSublayer:line atIndex:unsigned(boxShadows.count)];
+        [boxShadows addObject:line];
+      }
+    } else if (kind == kPaintBackgroundTextClipItem) {
       glyphClip = v;
       glyphClipCount = count;
     } else if (kind == kPaintBorderAreaMaskItem) {
@@ -2829,7 +2987,16 @@ static CALayer* lastDecorationLayer(CALayer* layer) {
   }
   if (oldDecorations || boxShadows.count)
     objc_setAssociatedObject(backing, &boxShadowKey, boxShadows.count ? boxShadows : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-  const CGColorRef color = background.CGColor, current = fill.backgroundColor;
+  CGColorRef color = background.CGColor, current = fill.backgroundColor;
+  if (!view && [backing isKindOfClass:PeachMacLayer.class]) {
+    PeachMacLayer* box = static_cast<PeachMacLayer*>(backing);
+    // One solid fill only. A masked box would antialias its edge twice.
+    if (node.kind == PEACH_NODE_BOX && !placed && !clips && !box.mask && cornerRadius > 0 &&
+        model.paint->size() == 6 && background.alphaComponent == 1 && CATransform3DIsIdentity(transform) &&
+        (!box.contents || box.roundedFill) && [box paintRoundedFill:background scale:scale]) {
+      color = nullptr;
+    } else if (box.roundedFill) [box clearRoundedFill];
+  }
   if (color != current && (!color || !current || !CGColorEqualToColor(color, current)))
     fill.backgroundColor = color;
   if (backing.shadowOpacity != shadowOpacity) backing.shadowOpacity = shadowOpacity;
@@ -2837,6 +3004,9 @@ static CALayer* lastDecorationLayer(CALayer* layer) {
     if (fill.borderWidth) fill.borderWidth = 0;
     clearBorders(fill);
   }
+  // Paint and position changes alone don't trigger Core Animation's sublayer layout.
+  if (!view && node.kind == PEACH_NODE_BOX && backing.sublayers.count == 1 &&
+      [backing.sublayers.firstObject isKindOfClass:PeachMacParagraphLayer.class]) [backing setNeedsLayout];
   if (node.kind == PEACH_NODE_TEXT && !isInput) {
     const peach_text_record* record;
     PeachMacParagraphLayer* paragraph = [backing isKindOfClass:PeachMacParagraphLayer.class]
@@ -2847,6 +3017,8 @@ static CALayer* lastDecorationLayer(CALayer* layer) {
         [paragraph update:_text record:record scale:scale];
         [paragraph showSelection:node.node core:_core inView:selectionView];
       } else [paragraph showInline:node core:_core scale:scale inView:selectionView];
+      if ([paragraph.superlayer isKindOfClass:PeachMacLayer.class]) [paragraph.superlayer setNeedsLayout];
+      else paragraph.inlineBackdrop = nil;
     }
   } else if (scroll) {
     const auto& values = *model.scroll;
@@ -3656,6 +3828,8 @@ static bool retainsOpaqueBackground(CALayer* root, CALayer* paint) {
       if (layerCursor < sublayers.count && sublayers[layerCursor] == childLayer) {
         ++layerCursor;
       } else {
+        if ([childLayer isKindOfClass:PeachMacParagraphLayer.class])
+          ((PeachMacParagraphLayer*)childLayer).inlineBackdrop = nil;
         if (previousLayer) [hostLayer insertSublayer:childLayer above:previousLayer];
         else [hostLayer insertSublayer:childLayer atIndex:0];
         sublayers = hostLayer.sublayers;

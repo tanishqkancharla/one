@@ -1,4 +1,7 @@
 #include "inline_paragraph.h"
+#if defined(SK_BUILD_FOR_MAC)
+#include "../core/style/visual_style.h"
+#endif
 #include "../text/text_transform.h"
 #include "../core/peach_core_text.h"
 
@@ -426,6 +429,9 @@ struct LineExtent {
   bool continuation;
   uint8_t clear;
   size_t box;
+#if defined(SK_BUILD_FOR_MAC)
+  double cloneStart = 0, cloneEnd = 0;
+#endif
 };
 
 class LineFitter final : public InlineConstraints {
@@ -472,7 +478,15 @@ class LineFitter final : public InlineConstraints {
     clear_ = 0;
     std::fill(active_.begin(), active_.end(), 0);
     active_[0] = 1;
+#if defined(SK_BUILD_FOR_MAC)
+    if (start == end) breakLimit_ = INFINITY;
+    cloneStart_ = cloneEnd_ = 0;
+#endif
     for (const LineExtent& box : extents_) {
+#if defined(SK_BUILD_FOR_MAC)
+      if (box.start < start && start < box.end) cloneStart_ += box.cloneStart;
+      if (start < end && box.start < end && end < box.end) cloneEnd_ += box.cloneEnd;
+#endif
       if (box.empty && box.continuation) continue;
       if (box.empty && box.start == box.end && fitted.phantom(box.start)) continue;
       if (box.start < end && box.end > start ||
@@ -510,7 +524,7 @@ class LineFitter final : public InlineConstraints {
       rebroken_ = true;
       // floats placed beside a line of a stale height move on the retry, so
       // only a settled line keeps its content from fitting again
-      if (!retry_) unfit_ = std::min(unfit_, breakWidth(content));
+      if (!retry_ && cloneEnd_ == 0) unfit_ = std::min(unfit_, breakWidth(content));
     } else {
       pending_ = room(top_, maximum_, content);
       if (pending_.y != top_) unfit_ = INFINITY;
@@ -523,7 +537,12 @@ class LineFitter final : public InlineConstraints {
     retry_ |= top_ != pending_.y;
     top_ = pending_.y;
     broken_ = pending_.width;
-    return static_cast<SkScalar>(pending_.width);
+#if defined(SK_BUILD_FOR_MAC)
+    // Rebreaking before a clone can free its end inset. Don't oscillate between the two widths.
+    if (cloneEnd_ > 0) breakLimit_ = std::min(breakLimit_, pending_.width);
+    broken_ = std::min(broken_, breakLimit_);
+#endif
+    return static_cast<SkScalar>(broken_);
   }
   void commit(size_t start, size_t end) override {
     if (end == built_.text.size() && start != end && built_.text[end - 1] != '\n' &&
@@ -591,16 +610,22 @@ class LineFitter final : public InlineConstraints {
     return rect;
   }
   InlineRect room(double top, double height, double required, bool fitIndent = true) {
-    const double indent = fitted.lines.empty() ? indent_ : 0;
-    InlineRect rect = space_ ? space_->available(top, height, std::max(0.0, breakWidth(required) + (fitIndent ? indent : 0)))
+    const double indent = (fitted.lines.empty() ? indent_ : 0) + cloneStart_;
+    const double insets = fitIndent ? indent + cloneEnd_ : 0;
+    InlineRect rect = space_ ? space_->available(top, height, std::max(0.0, breakWidth(required) + insets))
                              : InlineRect{0, top, width_, 0};
-    if (!rtl_) rect.x += indent;
-    rect.width = std::max(0.0, rect.width - (fitIndent ? indent : 0));
+    rect.x += rtl_ ? cloneEnd_ : indent;
+    rect.width = std::max(0.0, rect.width - insets);
     return rect;
   }
   peach_block::LineSpace* space_;
   std::span<const AlignmentBox> boxes_;
   std::vector<uint8_t> active_;
+#if defined(SK_BUILD_FOR_MAC)
+  double cloneStart_ = 0, cloneEnd_ = 0, breakLimit_ = INFINITY;
+#else
+  static constexpr double cloneStart_ = 0, cloneEnd_ = 0;
+#endif
   double width_, indent_, top_ = 0, maximum_ = 0, height_ = 0, required_ = INFINITY;
   // the width the paragraph last broke the current line in, and the narrowest
   // content that did not fit it in place
@@ -626,6 +651,7 @@ class FrozenInlineSource final : public Source {
     size_t textStart;
     size_t face;
     bool text, rtl;
+    bool clone = false;
   };
   struct MetricFace {
     Face face;
@@ -636,6 +662,7 @@ class FrozenInlineSource final : public Source {
   FrozenInlineSource(FontCollection& fonts, uint64_t generation) : fonts_(&fonts), generation_(generation) {}
   bool text(int32_t node) override { return record(node).text; }
   bool rightToLeft(int32_t node) override { return record(node).rtl; }
+  bool clonesDecoration(int32_t node) const { return record(node).clone; }
   size_t textStart(int32_t node) override { return record(node).textStart; }
   std::string_view utf8(int32_t node) override { return record(node).utf8; }
   uint64_t revision(int32_t node) override { return record(node).revision; }
@@ -768,6 +795,9 @@ class Paragraphs final : public Engine {
       frozen.slotIndices[node] = static_cast<uint32_t>(frozen.slots.size());
       frozen.slots.push_back({source_.utf8(node), source_.revision(node), source_.textStart(node),
           faceIndex, source_.text(node), source_.rightToLeft(node)});
+#if defined(SK_BUILD_FOR_MAC)
+      frozen.slots.back().clone = peach_style_store::clonesDecoration(node);
+#endif
     }
     return batch;
   }
@@ -1103,7 +1133,16 @@ class Paragraphs final : public Engine {
     const double indent = !firstLine ? 0 : rootFace.textIndent.unit == peach_block::kPercent
         ? snap(width * rootFace.textIndent.value / 100) : snap(rootFace.textIndent.value);
     const bool justifyLast = rootFace.alignLast == kJustify;
-    const bool constrained = space || indent != 0 || rootFace.align == kJustify || justifyLast;
+#if defined(SK_BUILD_FOR_MAC)
+    const auto clones = [this](const InlineItem& item) {
+      return item.kind == InlineItem::kOpen && (frozenSource_ ? frozenSource_->clonesDecoration(item.node)
+                                                             : peach_style_store::clonesDecoration(item.node));
+    };
+    const bool hasClones = std::any_of(items.begin(), items.end(), clones);
+#else
+    constexpr bool hasClones = false;
+#endif
+    const bool constrained = space || indent != 0 || rootFace.align == kJustify || justifyLast || hasClones;
     Built empty;
     Built& built = items.empty() ? empty : context(container, items, rtl,
         constrained ? kConstrained : kRegular);
@@ -1199,6 +1238,13 @@ class Paragraphs final : public Engine {
             LineExtent& box = extents[open.back()];
             box.end = i + 1 < count ? built.utf8[i + 1] : built.text.size();
             box.empty = box.empty && box.start == box.end;
+#if defined(SK_BUILD_FOR_MAC)
+            const auto& opening = items[box.box - 1];
+            if (clones(opening)) {
+              box.cloneStart = opening.inner;
+              box.cloneEnd = item.inner;
+            }
+#endif
             // empty tags after a soft break stay with the preceding line's content
             if (box.empty && box.start > 0 && built.text[box.start - 1] != '\n') {
               size_t before = box.start;
@@ -1307,6 +1353,11 @@ class Paragraphs final : public Engine {
     struct Shifts { size_t first = SIZE_MAX; std::vector<double> values; };
     STArray<4, Shifts> shifts;
     STArray<5, uint8_t> active;
+#if defined(SK_BUILD_FOR_MAC)
+    struct Continuation { double start = 0, end = 0; };
+    std::vector<std::vector<Continuation>> insets;
+    if (hasClones && !measure) insets.resize(count);
+#endif
     if (!measure) shifts.resize(count);
     active.resize(count + 1);
     for (size_t line = 0; line < lineCount; ++line) {
@@ -1324,6 +1375,21 @@ class Paragraphs final : public Engine {
           active[index + 1] = line == itemLine[index];
         } else active[index + 1] = line >= itemLine[index] && lineStart[line] < end;
       }
+#if defined(SK_BUILD_FOR_MAC)
+      if (!insets.empty()) {
+        Continuation edges;
+        for (size_t i = count; i-- > 0;) {
+          if (!active[i + 1] || closeOf[i] < 0) continue;
+          const bool before = built.start[i] < lineStart[line];
+          const bool after = lineEnd[line] < rangeEnd(i);
+          if (clones(items[i])) {
+            if (before) edges.start += items[i].inner;
+            if (after) edges.end += items[closeOf[i]].inner;
+          }
+          if (before || after) insets[i].push_back({before ? edges.start : 0, after ? edges.end : 0});
+        }
+      }
+#endif
       LineAlignment aligned = alignLine(alignments, active, !measure);
       above[line] = aligned.extent.above;
       below[line] = aligned.extent.below;
@@ -1585,6 +1651,13 @@ class Paragraphs final : public Engine {
         }
         left += offset[line] + drift(line, from, left);
         right += offset[line] + drift(line, to, right);
+#if defined(SK_BUILD_FOR_MAC)
+        if (!insets.empty() && line - itemLine[index] < insets[index].size()) {
+          const auto edges = insets[index][line - itemLine[index]];
+          left -= rtl ? edges.end : edges.start;
+          right += rtl ? edges.start : edges.end;
+        }
+#endif
         join(rect, left, right, itemBaseline(index, line) - box.ascent, itemBaseline(index, line) + box.descent);
         out.fragments[index].push_back(
             {left, itemBaseline(index, line) - box.ascent, right - left, box.ascent + box.descent});
@@ -1838,6 +1911,24 @@ class Paragraphs final : public Engine {
       built.layout(1e9);
       max = indent == 0 && !negativeAdvances ? paragraph.getMaxIntrinsicWidth()
           : indented(built, 1e9);
+#if defined(SK_BUILD_FOR_MAC)
+      // Include the design-unit rounding used by alignInlineGlyphs in a label's
+      // intrinsic width, but never give Core Text less room than it needs to fit.
+      if (factory_ == makeCoreTextParagraph && !face.variations.empty() && items.size() == 1 &&
+          items.front().kind == InlineItem::kRun && paragraph.lineNumber() == 1) {
+        double ink = max;
+        paragraph.visit([&](int, const Paragraph::VisitorInfo* run) {
+          if (!run || run->count == 0 || run->font.getSize() <= 0 || !run->font.getTypeface()) return;
+          const double units = run->font.getTypeface()->getUnitsPerEm() / double(run->font.getSize());
+          if (units <= 0) return;
+          STArray<32, SkScalar> widths;
+          widths.resize(run->count);
+          run->font.getWidths({run->glyphs, run->count}, widths);
+          for (double width : widths) ink += std::round(width * units) / units - width;
+        });
+        max = std::max(max, ink);
+      }
+#endif
       if (mixed && !negativeAdvances) {
         std::vector<LineMetrics> lines;
         paragraph.getLineMetrics(lines);

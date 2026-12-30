@@ -85,6 +85,8 @@ enum PaintKind : int {
   kPaintBorderAreaClipped = 1 << 9,
   kPaintNearest = 1 << 10,
 };
+// macOS only: clone, rtl, then the four device-pixel edges of each inline box.
+constexpr int kPaintInlineFragmentsItem = 26;
 constexpr int kPaintBackgroundClips = kPaintGlyphClipped | kPaintBorderAreaClipped;
 // skia's blend mode belongs to the image or gradient even when earlier layers are still loading
 constexpr int kPaintBlendShift = 11;

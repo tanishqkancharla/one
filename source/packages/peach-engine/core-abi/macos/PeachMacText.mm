@@ -8,7 +8,11 @@
 #include "../text/text_record.h"
 #include "../peach_core_dom_text.h"
 #include "../../native/scene_table.h"
+#include "../../native/paint/walk_order.h"
+#include "include/core/SkBitmap.h"
+#include "include/core/SkCanvas.h"
 #include "include/ports/SkTypeface_mac.h"
+#include "include/utils/mac/SkCGUtils.h"
 #include "peach_core_closure_fields.h"
 #include <algorithm>
 #include <array>
@@ -662,7 +666,86 @@ static void drawMacTextKitParagraph(PeachMacTextLayout* layout,
   }];
 }
 
+// Undo the origin rounding of static layers in the mount stream for ink only.
+static CGFloat inlinePhaseX(peach_core* core, peach_node node, CGFloat scale) {
+  using namespace peach_scene;
+  CGFloat phase = 0;
+  for (int slot = peach_core_impl::slotOf(core, node);
+       slot >= 0 && core->table->handle(slot) != core->active->container;
+       slot = peach_core_impl::layerParent(core, slot)) {
+    if ((core->table->integers(slot)[kFlags] & kPresentedBox) ||
+        peach_core_impl::listPresentation(core, slot).offset != 0) continue;
+    const double x = (core->table->doubles(slot)[kX] + peach_paint::projectedPlacement(slot).x) * scale;
+    phase += x - std::round(x);
+  }
+  return phase / scale;
+}
+
+// Match Skia's quarter-device-pixel grid without changing layout or hit testing.
+static void alignInlineGlyphs(std::vector<peach_inline::Glyphs>& runs, CGFloat scale,
+                              CGFloat phase, const peach_core_impl::TextFace& style) {
+  const CGFloat grid = scale * 4;
+  std::vector<CGSize> widths;
+  for (auto& run : runs) {
+    CGFloat units = 0;
+    // Variable weights can have fractional design-unit advances. Round only the
+    // nominal widths, preserving Core Text's kerning and cluster placement.
+    if (style.fontWeight != 400 || style.fontVariationSettings) {
+      CTFontRef face = SkTypeface_GetCTFontRef(run.font.getTypeface());
+      if (!face || run.ids.empty()) continue;
+      CTFontRef font = peach::paragraph_ink::sizedCTFont(face, run.font.getSize());
+      units = CTFontGetUnitsPerEm(font) / CTFontGetSize(font);
+      widths.resize(run.ids.size());
+      CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, run.ids.data(), widths.data(), run.ids.size());
+    }
+    CGFloat offset = phase;
+    for (size_t i = 0; i < run.positions.size(); ++i) {
+      auto& x = run.positions[i].fX;
+      x = std::floor((x + offset) * grid + 0.5) / grid;
+      if (units > 0) offset += std::round(widths[i].width * units) / units - widths[i].width;
+    }
+  }
+}
+
+static bool drawRetinaGlyphs(CGContextRef context, CGSize size, CGFloat scale, NSColor* color,
+                             NSColor* backdrop, const std::vector<peach_inline::Glyphs>& runs) {
+  const double w = std::ceil(size.width * scale), h = std::ceil(size.height * scale);
+  if (!(w > 0 && h > 0 && w * h <= 4 * 1024 * 1024)) return false;
+  NSColor* rgb = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+  SkBitmap bitmap;
+  if (!rgb || !bitmap.tryAllocN32Pixels(w, h)) return false;
+  SkCanvas canvas(bitmap, SkSurfaceProps(0, kUnknown_SkPixelGeometry, 0, 1));
+  const SkColor fill = backdrop ? SkColor4f{float(backdrop.redComponent), float(backdrop.greenComponent),
+                                          float(backdrop.blueComponent), 1}.toSkColor() : SK_ColorTRANSPARENT;
+  canvas.clear(fill);
+  canvas.scale(scale, scale);
+  SkPaint paint(SkColor4f{float(rgb.redComponent), float(rgb.greenComponent),
+                          float(rgb.blueComponent), float(rgb.alphaComponent)});
+  for (const auto& run : runs) {
+    SkFont font = run.font;
+    font.setSubpixel(true);
+    font.setHinting(SkFontHinting::kNone);
+    font.setEdging(SkFont::Edging::kAntiAlias);
+    canvas.drawGlyphs(run.ids, run.positions, {0, 0}, font, paint);
+  }
+  // Skia rounds opaque source-over differently than Core Animation. Leave unused pixels clear.
+  if (backdrop) {
+    const SkPMColor flat = SkPreMultiplyColor(fill);
+    for (int y = 0; y < bitmap.height(); ++y) {
+      auto* row = bitmap.getAddr32(0, y);
+      for (int x = 0; x < bitmap.width(); ++x) if (row[x] == flat) row[x] = 0;
+    }
+  }
+  CGImageRef image = SkCreateCGImageRef(bitmap);
+  if (!image) return false;
+  const CGFloat height = bitmap.height() / scale;
+  CGContextDrawImage(context, CGRectMake(0, -height, bitmap.width() / scale, height), image);
+  CGImageRelease(image);
+  return true;
+}
+
 @implementation PeachMacParagraphLayer {
+  CGFloat _inlinePhaseX, _inlineInkBottom;
   std::vector<peach_inline::Glyphs> _inlineGlyphs;
   std::vector<peach_core_impl::InlineDecorationStroke> _decorations;
   std::vector<SkRect> _selectionRects;
@@ -706,6 +789,11 @@ static void drawMacTextKitParagraph(PeachMacTextLayout* layout,
 - (void)setBounds:(CGRect)bounds {
   // preserve previous _layout until update: replaces it so live window resize never flashes blank
   [super setBounds:bounds];
+}
+- (void)setInlineBackdrop:(NSColor*)color {
+  if (_inlineBackdrop == color || [_inlineBackdrop isEqual:color]) return;
+  _inlineBackdrop = color;
+  [self setNeedsDisplay];
 }
 - (BOOL)tableRowEmphasized { return _tableRowEmphasized; }
 - (void)setTableRowEmphasized:(BOOL)emphasized {
@@ -784,6 +872,7 @@ static void drawMacTextKitParagraph(PeachMacTextLayout* layout,
   const auto* face = ink.face;
   const uint8_t smoothing = face ? face->fontSmoothing : PEACH_ENUM_WebkitFontSmoothing_auto;
   const bool hasGlyphs = glyphs != nullptr;
+  const CGFloat phaseX = hasGlyphs && scale >= 2 ? inlinePhaseX(core, node.node, scale) : 0;
   std::array<float, 4> nextRGBA{};
   if (hasGlyphs) {
     if (face->set & peach_core_impl::kSetFillColor) {
@@ -798,8 +887,25 @@ static void drawMacTextKitParagraph(PeachMacTextLayout* layout,
             return a.bounds == b.bounds && a.color == b.color && a.style == b.style && a.strike == b.strike;
           });
   const bool sameGlyphs = _hasInline && !_layout && _node == node.node && hasGlyphs &&
+      self.contentsScale == scale && _inlinePhaseX == phaseX &&
       ink.revision != 0 && ink.revision == _inlineRevision &&
       glyphs->size() == _inlineGlyphs.size();
+  // A rounded CSS descent can be smaller than the glyphs' actual ink bounds.
+  if (hasGlyphs && !sameGlyphs) {
+    _inlineInkBottom = 0;
+    std::vector<SkRect> boxes;
+    for (const auto& run : *glyphs) {
+      boxes.resize(run.ids.size());
+      run.font.getBounds(run.ids, boxes, nullptr);
+      for (size_t i = 0; i < boxes.size(); ++i)
+        _inlineInkBottom = std::max<CGFloat>(_inlineInkBottom, run.positions[i].y() + boxes[i].bottom());
+    }
+  }
+  if (hasGlyphs && !self.delegate && !self.masksToBounds && _inlineInkBottom > self.bounds.size.height) {
+    CGRect bounds = self.bounds;
+    bounds.size.height = std::ceil(_inlineInkBottom * scale) / scale;
+    self.bounds = bounds;
+  }
   const bool unchanged = _hasInline && !_layout && _node == node.node &&
       _paragraphSelection.empty() && self.contentsScale == scale &&
       CGSizeEqualToSize(_layoutBounds, self.bounds.size) &&
@@ -815,6 +921,7 @@ static void drawMacTextKitParagraph(PeachMacTextLayout* layout,
   _node = node.node;
   _layoutBounds = self.bounds.size;
   _hasInline = YES;
+  _inlinePhaseX = phaseX;
   _inlineRevision = hasGlyphs ? ink.revision : 0;
   _inlineRGBA = nextRGBA;
   _inlineSmoothing = smoothing;
@@ -832,7 +939,10 @@ static void drawMacTextKitParagraph(PeachMacTextLayout* layout,
   _paragraphSelection.clear();
   _decorations = std::move(nextDecorations);
   if (hasGlyphs) {
-    if (!sameGlyphs) _inlineGlyphs = *glyphs;
+    if (!sameGlyphs) {
+      _inlineGlyphs = *glyphs;
+      if (scale >= 2) alignInlineGlyphs(_inlineGlyphs, scale, phaseX, *face);
+    }
     _inlineColor = [NSColor colorWithSRGBRed:nextRGBA[0] green:nextRGBA[1] blue:nextRGBA[2] alpha:nextRGBA[3]];
   } else {
     _inlineGlyphs.clear();
@@ -845,12 +955,18 @@ static void drawMacTextKitParagraph(PeachMacTextLayout* layout,
   [self setNeedsDisplay];
 }
 - (void)drawInContext:(CGContextRef)context {
-  const BOOL unflipped = CGContextGetCTM(context).d > 0;
-  if (unflipped) {
-    CGContextSaveGState(context);
+  CGContextSaveGState(context);
+  if (CGContextGetCTM(context).d > 0) {
     CGContextTranslateCTM(context, 0, self.bounds.size.height);
     CGContextScaleCTM(context, 1, -1);
   }
+  CGContextSetShouldAntialias(context, true);
+  if (!self.opaque) CGContextSetShouldSmoothFonts(context, false);
+  CGContextSetAllowsFontSubpixelPositioning(context, true);
+  CGContextSetShouldSubpixelPositionFonts(context, true);
+  const bool quantize = self.contentsScale < 2.0;
+  CGContextSetAllowsFontSubpixelQuantization(context, quantize);
+  CGContextSetShouldSubpixelQuantizeFonts(context, quantize);
   if (_inlineColor) {
     if (!_selectionRects.empty()) {
       CGContextSetFillColorWithColor(context, (_selectionBackground ?: self.selectionBackground).CGColor);
@@ -862,6 +978,13 @@ static void drawMacTextKitParagraph(PeachMacTextLayout* layout,
       CGContextSaveGState(context);
       if (_inlineSmoothing) applyFontSmoothing(context, _inlineSmoothing);
       CGContextScaleCTM(context, 1, -1);
+      NSColor* backdrop = _selectionRects.empty() && _decorations.empty() && _fadeSpans.empty() &&
+          !_tableRowEmphasized && color.alphaComponent == 1 ? _inlineBackdrop : nil;
+      if (_inlineSmoothing == PEACH_ENUM_WebkitFontSmoothing_auto && self.contentsScale >= 2 &&
+          drawRetinaGlyphs(context, self.bounds.size, self.contentsScale, color, backdrop, _inlineGlyphs)) {
+        CGContextRestoreGState(context);
+        return;
+      }
       CGContextSetFillColorWithColor(context, color.CGColor);
       CGPoint stackPositions[128];
       std::vector<CGPoint> heapPositions;
@@ -927,7 +1050,7 @@ static void drawMacTextKitParagraph(PeachMacTextLayout* layout,
       [layout->_manager removeTemporaryAttribute:NSForegroundColorAttributeName forCharacterRange:characters];
     [NSGraphicsContext restoreGraphicsState];
   }
-  if (unflipped) CGContextRestoreGState(context);
+  CGContextRestoreGState(context);
 }
 @end
 
